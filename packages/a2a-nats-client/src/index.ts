@@ -47,6 +47,14 @@ export interface ServeAgentOptions {
   /** Broker URL, e.g. `nats://nats.my:4222`. Default: NATS_URL env or nats://nats.my:4222. */
   natsUrl?: string;
   version?: string;
+  /**
+   * Durable mode: JetStream-backed discovery index + task snapshots.
+   * Requires a broker with JetStream enabled; core behaviour is unchanged if
+   * JetStream writes fail (they are best-effort, see binding docs).
+   */
+  durable?: boolean;
+  /** Retention for persisted task snapshots (default 24 h). */
+  taskRetentionMs?: number;
 }
 
 export interface ServedAgent {
@@ -83,6 +91,8 @@ export async function serveAgent(
     skills: opts.skills,
     natsUrl,
     ...(opts.version !== undefined ? { version: opts.version } : {}),
+    ...(opts.durable !== undefined ? { durable: opts.durable } : {}),
+    ...(opts.taskRetentionMs !== undefined ? { taskRetentionMs: opts.taskRetentionMs } : {}),
   });
   agent.onTask(handler);
   await agent.start();

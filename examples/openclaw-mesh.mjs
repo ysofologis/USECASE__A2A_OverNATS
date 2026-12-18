@@ -6,7 +6,8 @@
  *   node examples/openclaw-mesh.mjs [--model provider/model] [--nats nats://nats.my:4222]
  *
  * What it exercises end to end:
- *   1. discovery        — both adapters appear on a2a.v1.discovery.advertise
+ *   1. discovery        — both adapters (--durable) land in the JetStream
+ *                          discovery index; the scan is instant
  *   2. message/stream   — researcher streams progress, returns an artifact
  *   3. message/send     — reviewer consumes the research text
  *   4. context memory   — a follow-up task in the same contextId lands on the
@@ -42,6 +43,7 @@ function serveAgentProcess({ agentId, openclawAgent, skill, label }) {
       "--skill", skill,
       "--timeout-sec", TURN_TIMEOUT,
       "--nats", NATS,
+      "--durable",
       "--verbose",
     ],
     { stdio: ["ignore", "pipe", "pipe"], env: process.env },
@@ -92,7 +94,7 @@ try {
 
   client = await connectA2A({ natsUrl: NATS, clientId: "mesh-orchestrator", requestTimeoutMs: 240_000 });
 
-  console.log("\n== 2. discovery ==");
+  console.log("\n== 2. discovery (durable JetStream index — instant, no heartbeat wait) ==");
   const waitCard = async (agentId) => {
     for (let i = 0; i < 30; i++) {
       try {
@@ -105,9 +107,9 @@ try {
   };
   const researcher = await waitCard("oc-researcher");
   const reviewer = await waitCard("oc-reviewer");
-  // listLiveAgents listens for adverts over a window; the heartbeat is 15 s, so
-  // the window has to cover at least one beat or the scan comes back empty.
-  const live = await client.listLiveAgents(16_000);
+  // Adapters run --durable, so their cards sit in the JetStream discovery
+  // index: this returns at once instead of waiting out a 15 s heartbeat.
+  const live = await client.listLiveAgents();
   console.log(`  live agents on the bus: ${live.map((c) => c.name).join(", ")}`);
   console.log(`  ${researcher.name} → skills: ${researcher.skills.map((s) => s.id).join(", ")}`);
   console.log(`  ${reviewer.name} → skills: ${reviewer.skills.map((s) => s.id).join(", ")}`);

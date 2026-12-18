@@ -49,7 +49,9 @@ d("e2e against live broker", () => {
   });
 
   it("discovers the agent via adverts", async () => {
-    const agents = await client.listLiveAgents(HEARTBEAT_INTERVAL_MS);
+    // Force the advert-window path (index:false): this agent is non-durable, so
+    // it lives in adverts only, and the durable-index fast path would skip it.
+    const agents = await client.listLiveAgents(HEARTBEAT_INTERVAL_MS, { index: false });
     const found = agents.find((a) => a.name === "Echo Test Agent");
     assert.ok(found, "expected the echo agent in adverts");
   });

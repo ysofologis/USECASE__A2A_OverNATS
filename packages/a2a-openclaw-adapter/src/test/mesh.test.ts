@@ -127,3 +127,56 @@ d("openclaw adapter on a live broker", () => {
     assert.match(task?.status.message?.parts[0]?.text ?? "", /no usable content/);
   });
 });
+
+// Durable pass-through: serveOpenClawAgent → serveAgent → A2ANatsAgent must
+// land the agent in the JetStream discovery index and persist its tasks.
+const DURABLE_ID = "oc-adapter-durable";
+d("openclaw adapter in durable mode", () => {
+  let served: ServedAgent;
+  let client: A2ANatsClient;
+
+  after(async () => {
+    await served?.stop();
+    await client?.close();
+    const nc = await (await import("nats")).connect({ servers: [NATS_URL] });
+    const jsm = await nc.jetstreamManager();
+    await jsm.streams.delete("KV_A2A_V1_TASKS_oc-adapter-durable").catch(() => undefined);
+    await nc.close();
+  });
+
+  it("is instantly discoverable via the index and persists its task", async () => {
+    client = await A2ANatsClient.connect(NATS_URL, { clientId: "adapter-durable-client" });
+    served = await serveOpenClawAgent({
+      agentId: DURABLE_ID,
+      openclawAgent: "fake",
+      description: "durable adapter test",
+      bin: writeFakeCli(),
+      durable: true,
+      natsUrl: NATS_URL,
+    });
+    try {
+      const indexed = await client.listIndexedAgents();
+      assert.ok(indexed.some((c) => c.name === served.card.name), "durable adapter should be indexed");
+
+      const { task } = await client.sendMessage(DURABLE_ID, "survive restart");
+      const taskId = task?.id!;
+      assert.equal(task?.status.state, "TASK_STATE_COMPLETED");
+
+      // restart the served agent (same id) — the task must be readable again
+      await served.stop();
+      served = await serveOpenClawAgent({
+        agentId: DURABLE_ID,
+        openclawAgent: "fake",
+        description: "durable adapter test",
+        bin: writeFakeCli(),
+        durable: true,
+        natsUrl: NATS_URL,
+      });
+      const got = await client.getTask(DURABLE_ID, taskId);
+      assert.equal(got.status.state, "TASK_STATE_COMPLETED");
+      assert.match(got.status.message?.parts[0]?.text ?? "", /^OC:survive restart\|/);
+    } finally {
+      await served?.stop();
+    }
+  });
+});

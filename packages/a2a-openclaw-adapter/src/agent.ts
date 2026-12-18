@@ -56,6 +56,10 @@ export interface OpenClawAgentOptions {
   cancelPollMs?: number;
   /** Log each turn (start, duration, state) to stdout. */
   verbose?: boolean;
+  /** JetStream-backed discovery index + task snapshots (broker needs -js). */
+  durable?: boolean;
+  /** Retention for persisted task snapshots (default 24 h). */
+  taskRetentionMs?: number;
 }
 
 /** Default skill so a freshly bridged agent is still discoverable by name. */
@@ -215,6 +219,8 @@ export async function serveOpenClawAgent(opts: OpenClawAgentOptions): Promise<Se
       skills: opts.skills?.length ? opts.skills : DEFAULT_SKILLS(opts.openclawAgent),
       ...(opts.natsUrl ? { natsUrl: opts.natsUrl } : {}),
       ...(opts.version ? { version: opts.version } : {}),
+      ...(opts.durable !== undefined ? { durable: opts.durable } : {}),
+      ...(opts.taskRetentionMs !== undefined ? { taskRetentionMs: opts.taskRetentionMs } : {}),
     },
     handler,
   );

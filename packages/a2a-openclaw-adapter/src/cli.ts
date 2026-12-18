@@ -30,6 +30,7 @@ Options:
   --timeout-sec <n>         Per-turn deadline in seconds    (default: 300)
   --nats <url>              Broker URL                      (default: NATS_URL or nats://nats.my:4222)
   --bin <path>              openclaw binary                 (default: ${DEFAULT_OPENCLAW_BIN})
+  --durable                 JetStream discovery index + task snapshots (broker needs -js)
   --verbose                 Log each task as it runs
   -h, --help                Show this help
 `;
@@ -45,6 +46,7 @@ interface CliOptions {
   timeoutSec: number;
   nats?: string;
   bin?: string;
+  durable: boolean;
   verbose: boolean;
   help: boolean;
 }
@@ -69,7 +71,7 @@ function parseSkill(spec: string): AgentSkillDef {
 }
 
 export function parseArgs(argv: string[]): CliOptions {
-  const opts: CliOptions = { skills: [], timeoutSec: 300, verbose: false, help: false };
+  const opts: CliOptions = { skills: [], timeoutSec: 300, durable: false, verbose: false, help: false };
   const take = (i: number, flag: string): string => {
     const value = argv[i + 1];
     if (value === undefined || value.startsWith("--")) throw new Error(`${flag} needs a value`);
@@ -139,6 +141,9 @@ export function parseArgs(argv: string[]): CliOptions {
         opts.bin = take(i, flag);
         i++;
         break;
+      case "--durable":
+        opts.durable = true;
+        break;
       case "--verbose":
         opts.verbose = true;
         break;
@@ -181,12 +186,14 @@ async function main(): Promise<void> {
     verbose: opts.verbose,
     ...(opts.nats ? { natsUrl: opts.nats } : {}),
     ...(opts.bin ? { bin: opts.bin } : {}),
+    ...(opts.durable ? { durable: true } : {}),
   });
 
   console.log(`[openclaw-a2a] ${agentId} → openclaw:${opts.openclawAgent}`);
   console.log(`[openclaw-a2a] card: ${served.card.name}`);
   console.log(`[openclaw-a2a] skills: ${served.card.skills.map((s) => s.id).join(", ") || "(default chat)"}`);
   console.log(`[openclaw-a2a] broker: ${opts.nats ?? process.env.NATS_URL ?? "nats://nats.my:4222"}`);
+  if (opts.durable) console.log("[openclaw-a2a] durable: JetStream discovery index + task snapshots");
   console.log(`[openclaw-a2a] ctrl-c to withdraw`);
 
   const stop = async () => {

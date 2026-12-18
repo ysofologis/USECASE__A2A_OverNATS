@@ -116,6 +116,27 @@ export const HEARTBEAT_INTERVAL_MS = 15_000;
 /** TTL after which an agent without a heartbeat is considered offline. */
 export const OFFLINE_AFTER_MS = 45_000;
 
+/**
+ * JetStream KV names used in durable mode. Bucket names must match
+ * `[A-Za-z0-9_-]+`, hence underscores rather than dots.
+ */
+export const KV_DISCOVERY_BUCKET = "A2A_V1_DISCOVERY";
+
+/** Per-agent task-snapshot bucket for `agentId` (JetStream KV). */
+export function taskBucketFor(agentId: string): string {
+  const id = agentId.replace(/[^A-Za-z0-9_-]/g, "-");
+  const name = `A2A_V1_TASKS_${id}`;
+  if (name.length <= 63) return name;
+  // KV bucket names are capped at 63 chars: keep the prefix + tail of the id.
+  return `${name.slice(0, 42)}_${name.slice(-20)}`;
+}
+
+/** Value stored per agent key in the discovery index bucket. */
+export interface DiscoveryEntry {
+  card: unknown; // AgentCard (kept verbatim)
+  ts: string; // RFC 3339 of the last heartbeat
+}
+
 /** Operation names (canonical A2A method names, slash form). */
 export const OP = {
   sendMessage: "message/send",

@@ -1,5 +1,5 @@
 import { connect, JSONCodec } from "nats";
-import type { ConnectionOptions, Msg, NatsConnection, Subscription } from "nats";
+import type { ConnectionOptions, Msg, NatsConnection, Subscription, KV } from "nats";
 import {
   A2A_PROTOCOL_VERSION,
   BINDING_VERSION,
@@ -7,12 +7,16 @@ import {
   HEARTBEAT_INTERVAL_MS,
   HDR_CORRELATION_ID,
   HDR_TASK_ID,
+  KV_DISCOVERY_BUCKET,
   NATS_BINDING_URI,
+  OFFLINE_AFTER_MS,
   OP,
   SUBJECT_PREFIX,
   isPubMsg,
   isTerminalState,
   subjects,
+  taskBucketFor,
+  type DiscoveryEntry,
 } from "./contract.js";
 import type { A2AError } from "./contract.js";
 import type {
@@ -73,6 +77,18 @@ export interface AgentOptions {
   outputModes?: string[];
   /** Publish discovery adverts (default true). */
   advertise?: boolean;
+  /**
+   * Durable mode: keep the AgentCard in the shared JetStream discovery index
+   * (`A2A_V1_DISCOVERY`, refreshed every heartbeat, auto-expired by TTL) and
+   * write every Task mutation through to a per-agent KV bucket so a restart
+   * restores `tasks/get`, `tasks/list` and cancel targets. In-flight handlers
+   * themselves do NOT resume — see README limitations.
+   */
+  durable?: boolean;
+  /** Retention for persisted task snapshots (default 24 h). */
+  taskRetentionMs?: number;
+  /** Called when a best-effort JetStream write fails (default: silent). */
+  onDurableError?: (err: unknown) => void;
 }
 
 /**
@@ -131,6 +147,8 @@ export class A2ANatsAgent {
   private advertiseTimer?: NodeJS.Timeout;
   private running = false;
   private handler?: TaskHandler;
+  private kvCards?: KV;
+  private kvTasks?: KV;
   readonly agentId: string;
   private readonly opts: AgentOptions;
 
@@ -154,6 +172,8 @@ export class A2ANatsAgent {
     };
     this.nc = await connect(connOpts);
     this.running = true;
+
+    if (this.opts.durable) await this.initDurable();
 
     const s = subjects(this.agentId);
     this.subs.push(
@@ -184,10 +204,76 @@ export class A2ANatsAgent {
     if (!this.running) return;
     this.running = false;
     if (this.advertiseTimer) clearInterval(this.advertiseTimer);
+    // Graceful withdraw: remove ourselves from the durable discovery index.
+    // (TTL would also expire the entry if we crash instead of stopping.)
+    if (this.kvCards) await this.dur("withdraw", () => this.kvCards!.delete(this.agentId));
     for (const sub of this.subs) sub.unsubscribe();
     this.subs = [];
+    this.kvCards = undefined;
+    this.kvTasks = undefined;
     await this.nc?.drain();
     this.nc = undefined;
+  }
+
+  // ------------------------------------------------------------------
+  // JetStream durability (opt-in)
+  // ------------------------------------------------------------------
+
+  /** Swallow-and-report a best-effort JetStream op so core ops never break. */
+  private async dur(label: string, fn: () => Promise<unknown>): Promise<void> {
+    try {
+      await fn();
+    } catch (err) {
+      this.opts.onDurableError?.(new Error(`a2a durable ${label}: ${String((err as Error)?.message ?? err)}`));
+    }
+  }
+
+  /**
+   * Create/bind the discovery and per-agent task KV buckets, then reload
+   * persisted task snapshots into memory so `tasks/get` and `tasks/list`
+   * survive a restart. Called from start() when `durable` is set.
+   */
+  private async initDurable(): Promise<void> {
+    const nc = this.nc!;
+    const js = nc.jetstream();
+    // Discovery index: shared bucket, one key per agent, refreshed every beat;
+    // TTL > offline window so a heartbeat is always present while online.
+    this.kvCards = await js.views.kv(KV_DISCOVERY_BUCKET, {
+      ttl: OFFLINE_AFTER_MS * 2,
+      history: 1,
+    });
+    // Task snapshots: per-agent bucket, single latest value per task id.
+    this.kvTasks = await js.views.kv(taskBucketFor(this.agentId), {
+      ttl: this.opts.taskRetentionMs ?? 24 * 60 * 60 * 1000,
+      history: 1,
+    });
+    await this.restoreTasks();
+  }
+
+  /** Load persisted tasks back into the in-memory map. */
+  private async restoreTasks(): Promise<void> {
+    if (!this.kvTasks) return;
+    // Drain keys() before get() — see listIndexedAgents for why (nats.js
+    // 2.29.3 truncates keys() if a get() runs inside its iteration).
+    const keys: string[] = [];
+    for await (const key of await this.kvTasks.keys()) keys.push(key);
+    for (const key of keys) {
+      await this.dur("restore", async () => {
+        const entry = await this.kvTasks!.get(key);
+        if (!entry || entry.operation === "DEL" || entry.value.length === 0) return;
+        const task = JSON.parse(new TextDecoder().decode(entry.value)) as Task;
+        if (task && typeof task.id === "string") this.tasks.set(task.id, task);
+      });
+    }
+    if (this.tasks.size > MAX_TASKS) this.pruneTasks();
+  }
+
+  /** Write-through a task snapshot (best-effort; core ops never block on it). */
+  private async persistTask(task: Task): Promise<void> {
+    if (!this.kvTasks) return;
+    await this.dur("persist", () =>
+      this.kvTasks!.put(task.id, new TextEncoder().encode(JSON.stringify(task))),
+    );
   }
 
   get connection(): NatsConnection | undefined {
@@ -223,12 +309,22 @@ export class A2ANatsAgent {
 
   private async publishAdvert(): Promise<void> {
     if (!this.nc) return;
+    const card = this.buildAgentCard();
     await publishJson(
       this.nc,
       DISCOVERY.advertise,
-      makePubMsg(this.agentId, this.buildAgentCard()),
+      makePubMsg(this.agentId, card),
       makeHeaders(this.agentId, "advertise", { "X-A2A-Op": "discovery/advertise" }),
     );
+    // Durable mode keeps a mirrored copy in the JetStream discovery index so a
+    // client can list live agents instantly instead of waiting out a heartbeat
+    // window. Stale entries expire by TTL; stop() deletes ours outright.
+    if (this.kvCards) {
+      const entry: DiscoveryEntry = { card, ts: nowIso() };
+      await this.dur("advert", () =>
+        this.kvCards!.put(this.agentId, new TextEncoder().encode(JSON.stringify(entry))),
+      );
+    }
   }
 
   private onCardRequest(msg: Msg): void {
@@ -327,6 +423,7 @@ export class A2ANatsAgent {
     task.history = [...(task.history ?? []), recorded].slice(-100);
     if (!existing) this.tasks.set(taskId, task);
     this.pruneTasks();
+    await this.persistTask(task);
 
     // ---- event plumbing -------------------------------------------------
     let seq = 0;
@@ -369,6 +466,7 @@ export class A2ANatsAgent {
       }
       const status = { state, ...(message ? { message } : {}), timestamp: nowIso() };
       task.status = status;
+      await this.persistTask(task);
       const ev: TaskStatusUpdateEvent = { taskId, contextId, status };
       // Stream events only go to the reply subject in streaming mode; in
       // request/reply mode the single reply must stay reserved for the final
@@ -398,6 +496,7 @@ export class A2ANatsAgent {
         // Accumulate into the authoritative task so tasks/get and the final
         // SendMessageResponse reflect streamed artifacts.
         upsertArtifact(ev);
+        await this.persistTask(task);
         if (streaming) await publishEvent("artifact_update", ev);
         await broadcast("artifact_update", ev);
       },
@@ -568,6 +667,7 @@ export class A2ANatsAgent {
     for (const [id] of terminalFirst.slice(0, this.tasks.size - MAX_TASKS)) {
       this.tasks.delete(id);
       this.cancelRequested.delete(id);
+      if (this.kvTasks) void this.dur("prune", () => this.kvTasks!.delete(id));
     }
   }
 }

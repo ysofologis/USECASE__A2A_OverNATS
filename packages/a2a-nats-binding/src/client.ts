@@ -4,11 +4,14 @@ import {
   DISCOVERY,
   HEARTBEAT_INTERVAL_MS,
   HDR_TASK_ID,
+  KV_DISCOVERY_BUCKET,
+  OFFLINE_AFTER_MS,
   OP,
   isPubEvent,
   isPubMsg,
   isTerminalState,
   subjects,
+  type DiscoveryEntry,
 } from "./contract.js";
 import { A2AOperationError, A2AProtocolError, A2ATimeoutError } from "./errors.js";
 import type {
@@ -143,14 +146,63 @@ export class A2ANatsClient {
   }
 
   /**
-   * Discover live agents by listening to advertise broadcasts for `windowMs`
-   * (default two heartbeat windows). Cards are deduplicated by interface url.
+   * Read the JetStream discovery index (`A2A_V1_DISCOVERY`) written by agents
+   * started with `durable: true`. Returns only cards whose heartbeat is
+   * fresher than `OFFLINE_AFTER_MS`. Throws `A2AProtocolError` if the broker
+   * has no JetStream or the index does not exist yet — callers that want a
+   * best-effort mesh listing should use {@link listLiveAgents}, which falls
+   * back to the advert window.
+   */
+  async listIndexedAgents(): Promise<AgentCard[]> {
+    if (!this.nc) throw new A2AProtocolError("client not connected");
+    const js = this.nc.jetstream();
+    const kv = await js.views.kv(KV_DISCOVERY_BUCKET, { bindOnly: true });
+    // Drain keys() fully BEFORE any get(): interleaving a get() inside the
+    // keys() async-iteration starves the pending subscription and truncates
+    // the list (nats.js 2.29.3) — only the first key would survive.
+    const keys: string[] = [];
+    for await (const key of await kv.keys()) keys.push(key);
+    const out: AgentCard[] = [];
+    for (const key of keys) {
+      const entry = await kv.get(key);
+      if (!entry || entry.operation === "DEL" || entry.value.length === 0) continue;
+      let parsed: DiscoveryEntry | undefined;
+      try {
+        parsed = JSON.parse(new TextDecoder().decode(entry.value)) as DiscoveryEntry;
+      } catch {
+        continue; // skip malformed index rows
+      }
+      const seen = Date.parse(parsed?.ts ?? "");
+      if (!parsed?.card || Number.isNaN(seen) || Date.now() - seen > OFFLINE_AFTER_MS) continue;
+      const card = parsed.card as AgentCard;
+      if (Array.isArray(card.supportedInterfaces) && card.name) out.push(card);
+    }
+    return out;
+  }
+
+  /**
+   * Discover live agents. Prefers the durable discovery index when present
+   * (instant, no heartbeat window); otherwise falls back to listening to
+   * advertise broadcasts for `windowMs` (default two heartbeat windows).
+   * Cards are deduplicated by interface url.
    *
    * Note: nats.js subscription `timeout` does not terminate the async
    * iterator on inactivity, so collection is bounded with an explicit race.
    */
-  async listLiveAgents(windowMs = HEARTBEAT_INTERVAL_MS * 2): Promise<AgentCard[]> {
+  async listLiveAgents(
+    windowMs = HEARTBEAT_INTERVAL_MS * 2,
+    opts: { index?: boolean } = {},
+  ): Promise<AgentCard[]> {
     if (!this.nc) throw new A2AProtocolError("client not connected");
+    // Fast path: durable index, if this mesh has any durable agents.
+    if (opts.index !== false) {
+      try {
+        const indexed = await this.listIndexedAgents();
+        if (indexed.length > 0) return dedupeCards(indexed);
+      } catch {
+        /* no JetStream / no index yet → advert fallback below */
+      }
+    }
     const found = new Map<string, AgentCard>();
     const sub = this.nc.subscribe(DISCOVERY.advertise);
     const collect = (async () => {
@@ -415,6 +467,12 @@ export class A2ANatsClient {
       throw err;
     }
   }
+}
+
+function dedupeCards(cards: AgentCard[]): AgentCard[] {
+  const byIface = new Map<string, AgentCard>();
+  for (const card of cards) byIface.set(card.supportedInterfaces[0]?.url ?? card.name, card);
+  return [...byIface.values()];
 }
 
 function mapEvent(body: { event: string; seq: number; payload: unknown }): StreamEvent {

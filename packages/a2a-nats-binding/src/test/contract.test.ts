@@ -9,6 +9,7 @@ import {
   isPubMsg,
   isTerminalState,
   subjects,
+  taskBucketFor,
 } from "../contract.js";
 import {
   makeHeaders,
@@ -88,5 +89,26 @@ describe("wire-op map", () => {
     assert.equal(OP.getTask, "tasks/get");
     assert.equal(OP.cancelTask, "tasks/cancel");
     assert.equal(DISCOVERY.advertise, "a2a.v1.discovery.advertise");
+  });
+});
+
+describe("task bucket naming", () => {
+  it("keeps KV-safe characters", () => {
+    const name = taskBucketFor("researcher_v2");
+    assert.match(name, /^[A-Za-z0-9_-]+$/);
+    assert.ok(name.startsWith("A2A_V1_TASKS_"));
+  });
+
+  it("replaces dots and wildcards that break KV bucket names", () => {
+    const name = taskBucketFor("a.b/c d*e");
+    assert.doesNotMatch(name, /[.*\/ ]/);
+  });
+
+  it("caps the bucket name at 63 chars, preserving a unique tail", () => {
+    const long = "x".repeat(120);
+    const name = taskBucketFor(long);
+    assert.ok(name.length <= 63, `len=${name.length}`);
+    // two ids differing only past the cap must still differ
+    assert.notEqual(taskBucketFor("y".repeat(60) + "A"), taskBucketFor("y".repeat(60) + "B"));
   });
 });

@@ -2,7 +2,7 @@
 
 [![A2A](https://img.shields.io/badge/A2A-1.0.0-blue)](https://a2a-protocol.org/latest/)
 [![binding](https://img.shields.io/badge/binding-nats%2Fv1-4c8)](https://github.com/a2a-overnats/bindings/nats/v1)
-[![test](https://img.shields.io/badge/tests-unit%2024%2F24%20%C2%B7%20e2e%2015%2F15-brightgreen)](#tests)
+[![test](https://img.shields.io/badge/tests-unit%2027%2F27%20%C2%B7%20e2e%2021%2F21-brightgreen)](#tests)
 
 Run the **Agent2Agent (A2A) protocol v1.0** over **NATS** as a custom protocol binding —
 so agents discover each other, trade tasks, stream progress, and cancel work **without
@@ -215,6 +215,8 @@ a2a.v1.agent.<id>.task.<tid>.ctl      cooperative cancel control
 a2a.v1.discovery.advertise            AgentCard adverts (15 s heartbeat)
 a2a.v1.discovery.card.<id>            card request/reply
 _a2a.stream.<correlation-id>          streaming reply inbox (message/stream)
+KV A2A_V1_DISCOVERY                   durable-mode discovery index (per-agent {card, ts})
+KV A2A_V1_TASKS_<id>                  durable-mode task snapshots (per-task full Task)
 ```
 
 Body = one `PubMsg` (request/response) or `PubEvent` (stream) envelope per NATS message;
@@ -227,6 +229,39 @@ Error mapping: agents reply with `{ code, message, task? }` inside the envelope
 (`TASK_NOT_FOUND`, `TASK_NOT_CANCELABLE`, `UNSUPPORTED_OPERATION`,
 `CONTENT_TYPE_NOT_SUPPORTED`, `INVALID_REQUEST`, `INTERNAL_ERROR`); clients surface them
 as `A2AOperationError`. No-responder / request timeouts surface as `A2ATimeoutError`.
+
+## Durable mode (JetStream)
+
+`durable: true` adds two JetStream KV buckets on top of the core binding — the broker
+must have JetStream enabled (KV needs NATS ≥ 2.6.2; `nats -js`):
+
+| Bucket | Key | Value | TTL |
+| --- | --- | --- | --- |
+| `A2A_V1_DISCOVERY` | agent id | `{ card, ts }`, refreshed every heartbeat | 90 s |
+| `A2A_V1_TASKS_<agent-id>` | task id | full Task snapshot, written on every mutation | 24 h (configurable) |
+
+```ts
+const agent = await serveAgent({ agentId: "worker", durable: true, /* … */ }, handler);
+```
+
+What you get:
+
+- **Instant discovery.** `client.listLiveAgents()` reads the index and returns at once
+  instead of waiting out a heartbeat window (it still falls back to the advert scan when
+  no durable agent has indexed yet; force it with `listLiveAgents(ms, { index: false })`).
+  `client.listIndexedAgents()` is the raw index read, filtering entries older than
+  `OFFLINE_AFTER_MS` (45 s).
+- **Crash/restart survival.** On start the agent restores its tasks from the bucket, so
+  `tasks/get`, `tasks/list` and the terminal-state guard keep working across restarts.
+- **Clean withdraw.** `stop()` deletes the agent's index entry; a crash leaves a row that
+  expires via TTL and is filtered by staleness meanwhile.
+
+What it deliberately does **not** do (v0.1): a running handler does not resume after a
+restart — the restored task keeps its last state (`WORKING`/`SUBMITTED`) until the client
+re-sends with the same `taskId` (which appends to history and re-runs the handler). JetStream
+writes are best-effort (`onDurableError` hook); if the broker rejects them, core request/reply
+keeps working. Mixed durable + non-durable meshes: the index fast path only sees durable
+agents, so list with `{ index: false }` or make all agents durable.
 
 ## Tests
 
@@ -241,40 +276,51 @@ Without a working `pnpm` (corepack wants the network for its pinned version), th
 suites run straight from the installed `node_modules`:
 
 ```bash
+cd packages/a2a-nats-binding && ./node_modules/.bin/tsc -p tsconfig.json
+node --test dist/test/contract.test.js                 # unit
+A2A_E2E=1 node --test dist/test/e2e.test.js dist/test/durable.test.js
 cd packages/a2a-openclaw-adapter && ./node_modules/.bin/tsc -p tsconfig.json
 node --test dist/test/openclaw.test.js                 # unit, no broker
 A2A_E2E=1 node --test dist/test/mesh.test.js           # needs a broker
 ```
 
-Current status (2026-12-18): binding **8/8 unit + 9/9 e2e**, adapter **16/16 unit + 6/6
-mesh e2e**, all green against `nats://nats.my:4222` (NATS 2.15.4, JetStream on). The
-adapter's e2e tests use a **fake** `openclaw` binary, so no model calls happen in CI; the
-live-model path is covered by `examples/openclaw-mesh.mjs`.
+Current status (2026-12-18): binding **11/11 unit + 9/9 e2e + 5/5 durable e2e**, adapter
+**16/16 unit + 7/7 mesh e2e**, all green against `nats://nats.my:4222` (NATS 2.15.4,
+JetStream on). The adapter's e2e tests use a **fake** `openclaw` binary, so no model calls
+happen in CI; the live-model path is covered by `examples/openclaw-mesh.mjs`.
 
 The binding covers discovery, send, stream, tasks/get, tasks/list, cancel semantics,
-unknown-agent timeout, terminal-state guard, handler-return artifact wrapping. The adapter
-covers CLI argv construction, both observed OpenClaw envelopes, prompt flattening, session
-mapping, spawn/exit/timeout/kill failures, and the mesh-facing behaviour (discovery, send,
-stream, context continuity, cancel, empty message).
+unknown-agent timeout, terminal-state guard, handler-return artifact wrapping, and durable
+mode (index discovery, staleness filter, concurrent-agent indexing, task survival across
+restart, clean withdraw). The adapter covers CLI argv construction, both observed OpenClaw
+envelopes, prompt flattening, session mapping, spawn/exit/timeout/kill failures, and the
+mesh-facing behaviour (discovery, send, stream, context continuity, cancel, durable
+pass-through, empty message).
 
 ## Known limitations (v0.1)
 
-- In-memory task store per agent process — JetStream durability is the next milestone.
+- Task state is in-memory unless `durable: true` (JetStream KV snapshots + discovery
+  index — see [Durable mode](#durable-mode-jetstream)); even then a **running handler does
+  not resume** after a process restart — the task is readable and can be re-driven with the
+  same `taskId`, but nothing replays it automatically (no per-agent request stream / DLQ yet).
 - `tasks/list` pagination is a stub (no page-token walk yet).
 - No wire auth yet (NKeys/JWT planned; assume broker-side auth for now).
 - Subject prefix fixed to `a2a.v1`.
 - Cancel is cooperative — observed between handler awaits, not pre-emptive.
-- Discovery scan (`listLiveAgents`) listens for a time window rather than reading a
-  KV index; JetStream KV mirror planned.
+- `sendMessageStream` returns on the terminal status update; the final task snapshot
+  published after it is not consumed (read `tasks/get` for the authoritative task).
 
 OpenClaw adapter (v0.1):
 
 - One OpenClaw turn per task: progress is coarse (a single WORKING update), because the
   CLI returns the assistant text only when the turn finishes.
-- `tasks/cancel` kills the CLI child; a gateway-side run may continue and its output is
-  discarded (OpenClaw 2026.12.14 has no verified headless interrupt for an in-flight run).
-- A task's in-memory state dies with the adapter process (same limit as the binding — no
-  JetStream durability yet).
+- `tasks/cancel` kills the CLI child. Probed on OpenClaw 2026.12.14: killing the child
+  does abort the gateway-side run — no further session writes for 60 s after cancel, the
+  canceled run's prompt never lands in session history, and later turns on the same
+  session key run normally. There is still no verified headless *gateway-side* interrupt,
+  so treat "aborted" as observed behaviour, not API.
+- With `--durable` a task's snapshot survives the adapter process (restart-restores
+  `tasks/get`/`tasks/list`; in-flight turns still need re-sending, same as the binding).
 - File parts (`url` / `raw`) are referenced in the prompt, not fetched and attached.
 - Every turn uses the adapter's `--model`; per-task model selection is not wired.
 

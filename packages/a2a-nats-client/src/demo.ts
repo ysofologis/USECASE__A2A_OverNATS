@@ -57,9 +57,10 @@ async function main(): Promise<void> {
       }
     }
 
-    // 4. Live agents on the mesh
+    // 4. Live agents on the mesh (advert scan: the echo agent is non-durable,
+    // so skip the JetStream index fast path)
     console.log("\n== discovery scan (2 heartbeat windows) ==");
-    const agents = await client.listLiveAgents();
+    const agents = await client.listLiveAgents(undefined, { index: false });
     for (const a of agents) console.log(`live: ${a.name} @ ${a.supportedInterfaces[0]?.url}`);
 
     await client.close();
