@@ -1,0 +1,26 @@
+{
+  "name": "a2a-openclaw-adapter",
+  "version": "0.1.0",
+  "description": "Expose an OpenClaw agent as an A2A v1.0 agent over the NATS binding (and call OpenClaw agents from the mesh)",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": ["dist"],
+  "bin": {
+    "openclaw-a2a-agent": "dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test dist/test/*.test.js"
+  },
+  "keywords": ["a2a", "agent2agent", "nats", "openclaw", "agents"],
+  "license": "MIT",
+  "dependencies": {
+    "a2a-nats-binding": "workspace:*",
+    "a2a-nats-client": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0",
+    "@types/node": "^26.0.0"
+  }
+}

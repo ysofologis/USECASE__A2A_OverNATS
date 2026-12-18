@@ -2,12 +2,13 @@
 
 [![A2A](https://img.shields.io/badge/A2A-1.0.0-blue)](https://a2a-protocol.org/latest/)
 [![binding](https://img.shields.io/badge/binding-nats%2Fv1-4c8)](https://github.com/a2a-overnats/bindings/nats/v1)
-[![test](https://img.shields.io/badge/e2e-9%2F9%20pass-brightgreen)](#tests)
+[![test](https://img.shields.io/badge/tests-unit%2024%2F24%20%C2%B7%20e2e%2015%2F15-brightgreen)](#tests)
 
 Run the **Agent2Agent (A2A) protocol v1.0** over **NATS** as a custom protocol binding —
 so agents discover each other, trade tasks, stream progress, and cancel work **without
-exposing a single HTTP port**. Ships as a low-level binding package plus a turnkey
-integration client ("add A2A to any Node/TS agent in ~10 lines").
+exposing a single HTTP port**. Ships as a low-level binding package, a turnkey integration
+client ("add A2A to any Node/TS agent in ~10 lines"), and an adapter that puts a **real
+OpenClaw agent** on the bus unchanged.
 
 - Spec: [A2A v1.0.0](https://a2a-protocol.org/latest/specification/) (Linux Foundation / AAIF)
 - Binding declaration: `AgentCard.supportedInterfaces[].protocolBinding = https://github.com/a2a-overnats/bindings/nats/v1`
@@ -32,15 +33,19 @@ ordered streaming with explicit completion, documented limitations.
 
 | Package | Purpose |
 | --- | --- |
-| [`packages/a2a-nats-binding`](packages/a2a-nats-binding) | Wire contract (subjects, envelopes, ProtoJSON types), `A2ANatsAgent` (server), `A2ANatsClient` (client). |
+| [`packages/a2a-nats-binding`](packages/a2a-nats-binding) | Wire contract (subjects, headers, envelopes, ProtoJSON types), `A2ANatsAgent` (server), `A2ANatsClient` (client). |
 | [`packages/a2a-nats-client`](packages/a2a-nats-client) | Vendor integration layer: `serveAgent()` + `connectA2A()` + helpers. |
-| [`examples/`](examples) | Runnable two-agent exchange + captured transcript. |
+| [`packages/a2a-openclaw-adapter`](packages/a2a-openclaw-adapter) | Turn a real OpenClaw agent into an A2A agent: `serveOpenClawAgent()` and the `openclaw-a2a-agent` CLI. |
+| [`examples/`](examples) | Runnable two-agent exchange + captured transcripts. |
 
 ## Quick start
 
 ```bash
 pnpm install
 pnpm -r build
+
+# real OpenClaw agents on the mesh (two adapter processes + orchestrator)
+node examples/openclaw-mesh.mjs
 
 # two-agent demo (discovery → streaming → handoff → follow-up → cancel)
 node examples/two-openclaw-agents.mjs
@@ -161,6 +166,46 @@ await served.stop();
 
 A handler may simply **return** `Part[]` — the agent wraps it as an artifact and completes.
 
+## Put a real OpenClaw agent on the mesh
+
+`a2a-openclaw-adapter` runs one `openclaw agent --json` turn per A2A task. No gateway
+API is assumed — the CLI flags come from `openclaw agent --help` (2026.12.14).
+
+```bash
+# expose the "researcher" agent as a2a agent "oc-researcher"
+node packages/a2a-openclaw-adapter/dist/cli.js \
+  --openclaw-agent researcher \
+  --agent-id oc-researcher \
+  --model bifrost/deepseek/deepseek-flash \
+  --skill research:Answer a research question in 3 short bullets with sources \
+  --timeout-sec 180 --verbose
+```
+
+…then any mesh client calls it like a native A2A agent:
+
+```ts
+import { connectA2A } from "a2a-nats-client";
+const client = await connectA2A();
+const { task } = await client.sendMessage("oc-researcher", "what is the A2A protocol?");
+```
+
+Programmatic form (embed in an existing Node process):
+
+```ts
+import { serveOpenClawAgent } from "a2a-openclaw-adapter";
+await serveOpenClawAgent({ agentId: "oc-reviewer", openclawAgent: "reviewer", model: "…" });
+```
+
+**Context mapping:** an A2A `contextId` becomes the OpenClaw session key
+`agent:<openclawAgent>:a2a-<contextId>`. A2A tasks are immutable, so a refinement is a
+new task in the same context — this mapping is what lets the OpenClaw agent remember
+the earlier turn. Verified in
+[`examples/OPENCLAW_MESH_TRANSCRIPT.md`](examples/OPENCLAW_MESH_TRANSCRIPT.md): a
+follow-up in one context came back with *"Three bullets."*
+
+**Cancel:** `tasks/cancel` is detected by the handler poll (default 250 ms), the CLI
+child is killed, and the task lands on `TASK_STATE_CANCELED`.
+
 ## Wire contract (summary)
 
 ```
@@ -188,12 +233,29 @@ as `A2AOperationError`. No-responder / request timeouts surface as `A2ATimeoutEr
 ```bash
 pnpm test                                        # unit (no broker needed)
 A2A_E2E=1 pnpm --filter a2a-nats-binding test    # e2e against a live broker
-bash scripts/run-e2e.sh                          # same thing
+A2A_E2E=1 pnpm --filter a2a-openclaw-adapter test
+bash scripts/run-e2e.sh                          # binding e2e against the live broker
 ```
 
-Current status: **8/8 unit + 9/9 e2e green** against a live NATS 2.15 broker
-(discovery, send, stream, tasks/get, tasks/list, cancel semantics, unknown-agent
-timeout, terminal-state guard, handler-return artifact wrapping).
+Without a working `pnpm` (corepack wants the network for its pinned version), the same
+suites run straight from the installed `node_modules`:
+
+```bash
+cd packages/a2a-openclaw-adapter && ./node_modules/.bin/tsc -p tsconfig.json
+node --test dist/test/openclaw.test.js                 # unit, no broker
+A2A_E2E=1 node --test dist/test/mesh.test.js           # needs a broker
+```
+
+Current status (2026-12-18): binding **8/8 unit + 9/9 e2e**, adapter **16/16 unit + 6/6
+mesh e2e**, all green against `nats://nats.my:4222` (NATS 2.15.4, JetStream on). The
+adapter's e2e tests use a **fake** `openclaw` binary, so no model calls happen in CI; the
+live-model path is covered by `examples/openclaw-mesh.mjs`.
+
+The binding covers discovery, send, stream, tasks/get, tasks/list, cancel semantics,
+unknown-agent timeout, terminal-state guard, handler-return artifact wrapping. The adapter
+covers CLI argv construction, both observed OpenClaw envelopes, prompt flattening, session
+mapping, spawn/exit/timeout/kill failures, and the mesh-facing behaviour (discovery, send,
+stream, context continuity, cancel, empty message).
 
 ## Known limitations (v0.1)
 
@@ -204,6 +266,17 @@ timeout, terminal-state guard, handler-return artifact wrapping).
 - Cancel is cooperative — observed between handler awaits, not pre-emptive.
 - Discovery scan (`listLiveAgents`) listens for a time window rather than reading a
   KV index; JetStream KV mirror planned.
+
+OpenClaw adapter (v0.1):
+
+- One OpenClaw turn per task: progress is coarse (a single WORKING update), because the
+  CLI returns the assistant text only when the turn finishes.
+- `tasks/cancel` kills the CLI child; a gateway-side run may continue and its output is
+  discarded (OpenClaw 2026.12.14 has no verified headless interrupt for an in-flight run).
+- A task's in-memory state dies with the adapter process (same limit as the binding — no
+  JetStream durability yet).
+- File parts (`url` / `raw`) are referenced in the prompt, not fetched and attached.
+- Every turn uses the adapter's `--model`; per-task model selection is not wired.
 
 ## Layout
 
@@ -219,9 +292,16 @@ packages/a2a-nats-client/src/
   index.ts      serveAgent / connectA2A / textOf
   demo.ts       echo-agent end-to-end demo
   agents/echo-agent.ts  reference agent
+packages/a2a-openclaw-adapter/src/
+  openclaw.ts   CLI turn runner (argv, envelope parsing, timeouts, kill)
+  agent.ts      serveOpenClawAgent — A2A handler ↔ one OpenClaw turn
+  cli.ts        openclaw-a2a-agent binary
+  test/         unit (fake CLI) + mesh e2e (fake CLI, live broker)
 examples/
   two-openclaw-agents.mjs  two-agent exchange (this README's transcript)
+  openclaw-mesh.mjs        two REAL OpenClaw agents over the mesh
   TRANSCRIPT.md            captured run + commentary
+  OPENCLAW_MESH_TRANSCRIPT.md  live OpenClaw run + what it proves
 ```
 
 ## License
