@@ -99,6 +99,10 @@ export function subjects(agentId: string) {
     events: `${root}.events`,
     /** Cooperative cancel control subject for a specific task. */
     taskControl: (taskId: string) => `${SUBJECT_PREFIX}.agent.${agentId}.task.${taskId}.ctl`,
+    /** Durable-mode JetStream request queue (bound to the per-agent stream). */
+    req: `${root}.req`,
+    /** Dead-letter subject for requests that exceeded max delivery attempts. */
+    dlq: `${root}.req.dlq`,
   } as const;
 }
 
@@ -117,19 +121,52 @@ export const HEARTBEAT_INTERVAL_MS = 15_000;
 export const OFFLINE_AFTER_MS = 45_000;
 
 /**
- * JetStream KV names used in durable mode. Bucket names must match
- * `[A-Za-z0-9_-]+`, hence underscores rather than dots.
+ * JetStream KV/stream names used in durable mode. Stream/bucket/consumer names
+ * must match `[A-Za-z0-9_-]+`, hence underscores rather than dots.
  */
 export const KV_DISCOVERY_BUCKET = "A2A_V1_DISCOVERY";
 
-/** Per-agent task-snapshot bucket for `agentId` (JetStream KV). */
-export function taskBucketFor(agentId: string): string {
-  const id = agentId.replace(/[^A-Za-z0-9_-]/g, "-");
-  const name = `A2A_V1_TASKS_${id}`;
+/** Jet-safe name: `<prefix>_<sanitized-id>` capped at 63 chars keeping a unique tail. */
+export function jsSafeName(prefix: string, id: string): string {
+  const name = `${prefix}_${id.replace(/[^A-Za-z0-9_-]/g, "-")}`;
   if (name.length <= 63) return name;
-  // KV bucket names are capped at 63 chars: keep the prefix + tail of the id.
   return `${name.slice(0, 42)}_${name.slice(-20)}`;
 }
+
+/** Per-agent task-snapshot bucket for `agentId` (JetStream KV). */
+export function taskBucketFor(agentId: string): string {
+  return jsSafeName("A2A_V1_TASKS", agentId);
+}
+
+/** Per-agent durable request stream for `agentId` (JetStream work queue). */
+export function requestStreamFor(agentId: string): string {
+  return jsSafeName("A2A_V1_REQ", agentId);
+}
+
+/** Durable push-consumer name of the request work queue (inside the per-agent stream). */
+export const REQ_CONSUMER_NAME = "a2a-req";
+
+/** Durable pull-consumer name used to inspect the dead-letter subject. */
+export const DLQ_CONSUMER_NAME = "a2a-dlq";
+
+/** Defaults for the durable request stream. */
+export const REQ_MAX_DELIVER = 5;
+export const REQ_ACK_WAIT_MS = 600_000;
+export const REQ_RETENTION_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * NATS header: client reply subject carried INSIDE the message for durable
+ * requests. JetStream does not persist a message's reply-to, so the request
+ * queue convention is to smuggle the inbox here and have the agent publish
+ * the response to it once the task reaches its final state.
+ */
+export const HDR_REPLY_TO = "X-A2A-Reply" as const;
+
+/** NATS header on dead-lettered requests: why the message was parked. */
+export const HDR_DLQ_REASON = "X-A2A-DLQ-Reason" as const;
+
+/** NATS header on dead-lettered requests: delivery attempts it survived. */
+export const HDR_DLQ_DELIVERIES = "X-A2A-DLQ-Deliveries" as const;
 
 /** Value stored per agent key in the discovery index bucket. */
 export interface DiscoveryEntry {

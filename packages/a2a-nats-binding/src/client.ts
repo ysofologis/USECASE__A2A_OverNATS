@@ -1,15 +1,21 @@
-import { connect, JSONCodec, syncIterator } from "nats";
+import { AckPolicy, connect, DeliverPolicy, JSONCodec, syncIterator } from "nats";
 import type { ConnectionOptions, Msg, NatsConnection } from "nats";
 import {
   DISCOVERY,
+  DLQ_CONSUMER_NAME,
   HEARTBEAT_INTERVAL_MS,
+  HDR_DLQ_DELIVERIES,
+  HDR_DLQ_REASON,
+  HDR_REPLY_TO,
   HDR_TASK_ID,
   KV_DISCOVERY_BUCKET,
   OFFLINE_AFTER_MS,
   OP,
+  REQ_CONSUMER_NAME,
   isPubEvent,
   isPubMsg,
   isTerminalState,
+  requestStreamFor,
   subjects,
   type DiscoveryEntry,
 } from "./contract.js";
@@ -57,6 +63,14 @@ export interface SendOptions {
   /** Continue an existing task / start a named task. */
   taskId?: string;
   contextId?: string;
+  /**
+   * Route this send through the agent's JetStream request work-queue (durable
+   * mode). The request survives the agent being down: it queues in the stream
+   * and runs on next start; a crash mid-handler is redelivered. On timeout the
+   * request is NOT cancelled — it may still run later; poll `getTask` with the
+   * returned task id (use `returnImmediately` to get it at once).
+   */
+  durable?: boolean;
 }
 
 export interface SendMessageResult {
@@ -235,6 +249,8 @@ export class A2ANatsClient {
    * Send a message and wait for the outcome. By default resolves at a
    * terminal/interrupted task state; with `returnImmediately` resolves as
    * soon as the task is accepted (then poll via getTask / subscribe events).
+   * With `durable` the request travels via the agent's JetStream work-queue
+   * and survives the agent being down or crashing mid-handler.
    */
   async sendMessage(
     agentId: string,
@@ -277,6 +293,22 @@ export class A2ANatsClient {
           }
         : {}),
     };
+
+    if (opts.durable) {
+      try {
+        return await this.durableRequest(id, OP.sendMessage, request, opts);
+      } catch (err) {
+        if (err instanceof A2ATimeoutError) throw err; // queued, answer pending
+        // Fall back to core RPC only when the publish provably never stored
+        // the request (no JetStream / no such stream): a timeout after send
+        // would risk double-execution via the fallback.
+        if (err instanceof A2AProtocolError && /no jetstream|no responders|503|stream not found|no such/i.test(err.message)) {
+          /* fall through to core */
+        } else {
+          throw err;
+        }
+      }
+    }
 
     return this.requestPubMsg(
       subjects(id).rpc,
@@ -333,22 +365,28 @@ export class A2ANatsClient {
       (timerRef as NodeJS.Timeout & { unref?: () => void }).unref?.();
     });
     try {
-      // Fire the request with reply = dedicated inbox; agent streams PubEvents there.
-      this.nc.publish(
-        subjects(id).rpc,
-        jc.encode(makePubMsg(this.clientId, request as unknown as Record<string, unknown>)),
-        {
-          headers: makeHeaders(
-            this.clientId,
-            correlationId,
-            {
-              "X-A2A-Op": OP.sendStreamingMessage,
-              ...(opts.taskId !== undefined ? { [HDR_TASK_ID]: opts.taskId } : {}),
-            },
-          ),
-          reply: inbox,
-        },
-      );
+      if (opts.durable) {
+        // JetStream work-queue path: request survives the agent being down or
+        // crashing; stream events still flow to `inbox` core-side as usual.
+        await this.durablePublish(id, OP.sendStreamingMessage, request, correlationId, inbox, opts);
+      } else {
+        // Fire the request with reply = dedicated inbox; agent streams PubEvents there.
+        this.nc.publish(
+          subjects(id).rpc,
+          jc.encode(makePubMsg(this.clientId, request as unknown as Record<string, unknown>)),
+          {
+            headers: makeHeaders(
+              this.clientId,
+              correlationId,
+              {
+                "X-A2A-Op": OP.sendStreamingMessage,
+                ...(opts.taskId !== undefined ? { [HDR_TASK_ID]: opts.taskId } : {}),
+              },
+            ),
+            reply: inbox,
+          },
+        );
+      }
 
       while (true) {
         const pulled = await Promise.race([iter.next(), deadline]);
@@ -467,6 +505,205 @@ export class A2ANatsClient {
       throw err;
     }
   }
+
+  // ------------------------------------------------------------------
+  // durable request queue (JetStream work queue)
+  // ------------------------------------------------------------------
+
+  /** Publish a PubMsg request onto the agent's request stream (best-effort ack). */
+  private async durablePublish(
+    id: string,
+    op: string,
+    request: object,
+    correlationId: string,
+    replyInbox: string,
+    opts: SendOptions,
+  ): Promise<void> {
+    const nc = this.nc!;
+    const js = nc.jetstream();
+    const headers = makeHeaders(this.clientId, correlationId, {
+      "X-A2A-Op": op,
+      [HDR_REPLY_TO]: replyInbox,
+      ...(opts.taskId !== undefined ? { [HDR_TASK_ID]: opts.taskId } : {}),
+    });
+    try {
+      await js.publish(subjects(id).req, jc.encode(makePubMsg(this.clientId, request as unknown as Record<string, unknown>)), {
+        // msgID == correlation id: a client retry inside the stream's duplicate
+        // window cannot enqueue a second copy of the same request.
+        msgID: correlationId,
+        headers,
+        timeout: 5000,
+      });
+    } catch (err) {
+      throw new A2AProtocolError(
+        `durable publish to ${subjects(id).req} failed: ${String((err as Error)?.message ?? err)}`,
+      );
+    }
+  }
+
+  /** Durable request/reply: publish to the work queue, await the response inbox. */
+  private async durableRequest(
+    id: string,
+    op: string,
+    request: object,
+    opts: SendOptions,
+  ): Promise<Record<string, unknown>> {
+    if (!this.nc) throw new A2AProtocolError("client not connected");
+    const correlationId = `c-${uuid()}`;
+    const inbox = `_a2a.durable.${correlationId}`;
+    const timeoutMs = opts.timeoutMs ?? this.requestTimeoutMs;
+    const sub = this.nc.subscribe(inbox, { max: 1 });
+    const iter = syncIterator(sub);
+    let timerRef: NodeJS.Timeout | undefined;
+    try {
+      await this.durablePublish(id, op, request, correlationId, inbox, opts);
+      const deadline = new Promise<"deadline">((resolve) => {
+        timerRef = setTimeout(() => resolve("deadline"), timeoutMs);
+        (timerRef as NodeJS.Timeout & { unref?: () => void }).unref?.();
+      });
+      const pulled = await Promise.race([iter.next(), deadline]);
+      if (pulled === "deadline") throw new A2ATimeoutError(subjects(id).req, timeoutMs);
+      if (pulled === null || pulled === undefined) {
+        throw new A2AProtocolError("durable reply subscription closed early");
+      }
+      const body = jc.decode((pulled as Msg).data) as unknown;
+      if (!isPubMsg(body)) throw new A2AProtocolError("durable reply is not a PubMsg envelope");
+      return body.payload as Record<string, unknown>;
+    } finally {
+      if (timerRef) clearTimeout(timerRef);
+      sub.unsubscribe();
+    }
+  }
+
+  /** Ensure the durable DLQ pull consumer exists on the agent's request stream. */
+  private async ensureDlqConsumer(
+    jsm: Awaited<ReturnType<NatsConnection["jetstreamManager"]>>,
+    stream: string,
+    dlqSubject: string,
+  ): Promise<void> {
+    try {
+      await jsm.consumers.info(stream, DLQ_CONSUMER_NAME);
+    } catch {
+      await jsm.consumers.add(stream, {
+        durable_name: DLQ_CONSUMER_NAME,
+        ack_policy: AckPolicy.Explicit,
+        deliver_policy: DeliverPolicy.All,
+        filter_subject: dlqSubject,
+      });
+    }
+  }
+
+  /** Live statistics of an agent's durable request queue (zeros if none). */
+  async queueStats(agentId: string): Promise<QueueStats> {
+    if (!this.nc) throw new A2AProtocolError("client not connected");
+    const id = sanitizeAgentId(agentId);
+    const jsm = await this.nc.jetstreamManager();
+    try {
+      const ci = await jsm.consumers.info(requestStreamFor(id), REQ_CONSUMER_NAME);
+      return {
+        pending: ci.num_pending,
+        unacked: ci.num_ack_pending,
+        redelivered: ci.num_redelivered,
+        waiting: ci.num_waiting,
+      };
+    } catch {
+      return { pending: 0, unacked: 0, redelivered: 0, waiting: 0 };
+    }
+  }
+
+  /**
+   * Read up to `max` parked requests from the agent's dead-letter queue.
+   * Non-destructive (mack): entries stay until {@link redriveDeadLetters}
+   * consumes them. Throws if the broker has no JetStream.
+   */
+  async listDeadLetters(agentId: string, opts: { max?: number } = {}): Promise<DeadLetterEntry[]> {
+    if (!this.nc) throw new A2AProtocolError("client not connected");
+    const id = sanitizeAgentId(agentId);
+    const js = this.nc.jetstream();
+    const jsm = await this.nc.jetstreamManager();
+    const stream = requestStreamFor(id);
+    await this.ensureDlqConsumer(jsm, stream, subjects(id).dlq);
+    const out: DeadLetterEntry[] = [];
+    for await (const m of js.fetch(stream, DLQ_CONSUMER_NAME, {
+      batch: opts.max ?? 50,
+      no_wait: true,
+    })) {
+      let payload: Record<string, unknown> | undefined;
+      let ts = "";
+      try {
+        const env = jc.decode(m.data) as unknown;
+        if (isPubMsg(env)) {
+          payload = env.payload as Record<string, unknown>;
+          ts = env.ts;
+        }
+      } catch {
+        /* keep the entry with no payload */
+      }
+      out.push({
+        correlationId: m.headers?.get("X-A2A-Correlation-Id") ?? "",
+        op: m.headers?.get("X-A2A-Op") ?? "",
+        ...(payload !== undefined ? { payload } : {}),
+        reason: m.headers?.get(HDR_DLQ_REASON) ?? "",
+        deliveries: Number(m.headers?.get(HDR_DLQ_DELIVERIES) ?? "0"),
+        seq: m.seq,
+        ts,
+      });
+      // Stay non-destructive: nak makes the entry available to the next
+      // listing (and to redriveDeadLetters) instead of hiding it until the
+      // ack window expires. redriveDeadLetters is what acks entries away.
+      m.nak();
+    }
+    return out;
+  }
+
+  /**
+   * Re-enqueue dead-lettered requests with fresh correlation ids (ack-ing the
+   * DLQ entries as they are replayed). Returns how many were re-queued. The
+   * original reply inboxes are gone; read results via `getTask`/events.
+   */
+  async redriveDeadLetters(agentId: string, opts: { max?: number } = {}): Promise<number> {
+    if (!this.nc) throw new A2AProtocolError("client not connected");
+    const id = sanitizeAgentId(agentId);
+    const js = this.nc.jetstream();
+    const jsm = await this.nc.jetstreamManager();
+    const stream = requestStreamFor(id);
+    await this.ensureDlqConsumer(jsm, stream, subjects(id).dlq);
+    let n = 0;
+    for await (const m of js.fetch(stream, DLQ_CONSUMER_NAME, {
+      batch: opts.max ?? 50,
+      no_wait: true,
+    })) {
+      const op = m.headers?.get("X-A2A-Op") ?? OP.sendMessage;
+      const corr = `c-${uuid()}`;
+      const headers = makeHeaders(this.clientId, corr, { "X-A2A-Op": op });
+      await js.publish(subjects(id).req, m.data, { msgID: corr, headers });
+      m.ack();
+      n++;
+    }
+    return n;
+  }
+}
+
+export interface QueueStats {
+  /** Requests stored but not yet delivered to the agent. */
+  pending: number;
+  /** Delivered and awaiting ack (a running handler, or a leak). */
+  unacked: number;
+  /** Redeliveries so far (crashes / nacks). */
+  redelivered: number;
+  /** Pull/wait requests outstanding (0 for the push work consumer). */
+  waiting: number;
+}
+
+export interface DeadLetterEntry {
+  correlationId: string;
+  op: string;
+  /** Decoded A2A request payload, when the envelope was intact. */
+  payload?: Record<string, unknown>;
+  reason: string;
+  deliveries: number;
+  seq: number;
+  ts: string;
 }
 
 function dedupeCards(cards: AgentCard[]): AgentCard[] {

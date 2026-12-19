@@ -1,19 +1,44 @@
-import { connect, JSONCodec } from "nats";
-import type { ConnectionOptions, Msg, NatsConnection, Subscription, KV } from "nats";
+import {
+  connect,
+  consumerOpts,
+  DiscardPolicy,
+  headers as newHeaders,
+  JSONCodec,
+  nanos,
+  RetentionPolicy,
+  StorageType,
+} from "nats";
+import type {
+  ConnectionOptions,
+  JetStreamSubscription,
+  JsMsg,
+  Msg,
+  NatsConnection,
+  Subscription,
+  KV,
+} from "nats";
 import {
   A2A_PROTOCOL_VERSION,
   BINDING_VERSION,
   DISCOVERY,
-  HEARTBEAT_INTERVAL_MS,
   HDR_CORRELATION_ID,
+  HDR_DLQ_DELIVERIES,
+  HDR_DLQ_REASON,
+  HDR_REPLY_TO,
   HDR_TASK_ID,
+  HEARTBEAT_INTERVAL_MS,
   KV_DISCOVERY_BUCKET,
   NATS_BINDING_URI,
   OFFLINE_AFTER_MS,
   OP,
+  REQ_ACK_WAIT_MS,
+  REQ_CONSUMER_NAME,
+  REQ_MAX_DELIVER,
+  REQ_RETENTION_MS,
   SUBJECT_PREFIX,
   isPubMsg,
   isTerminalState,
+  requestStreamFor,
   subjects,
   taskBucketFor,
   type DiscoveryEntry,
@@ -48,6 +73,8 @@ import {
 
 const jc = JSONCodec();
 
+const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
 /** Max tasks kept in memory (oldest terminal tasks are pruned first). */
 const MAX_TASKS = 1000;
 
@@ -79,14 +106,28 @@ export interface AgentOptions {
   advertise?: boolean;
   /**
    * Durable mode: keep the AgentCard in the shared JetStream discovery index
-   * (`A2A_V1_DISCOVERY`, refreshed every heartbeat, auto-expired by TTL) and
-   * write every Task mutation through to a per-agent KV bucket so a restart
-   * restores `tasks/get`, `tasks/list` and cancel targets. In-flight handlers
-   * themselves do NOT resume — see README limitations.
+   * (`A2A_V1_DISCOVERY`, refreshed every heartbeat, auto-expired by TTL), write
+   * every Task mutation through to a per-agent KV bucket, and run a JetStream
+   * request work-queue so sends published while the agent is down (or crash
+   * mid-handler) are redelivered on restart. See README "Durable mode".
    */
   durable?: boolean;
   /** Retention for persisted task snapshots (default 24 h). */
   taskRetentionMs?: number;
+  /**
+   * Durable-mode request work-queue (default true when `durable` is set).
+   * When on, clients may publish `message/send`-style requests to
+   * `a2a.v1.agent.<id>.req` (JetStream); the agent consumes them with a
+   * durable consumer, redelivers on failure, and parks poison requests on
+   * `...req.dlq` after `reqMaxDeliver` attempts.
+   */
+  requestStream?: boolean;
+  /** Max delivery attempts before a request is dead-lettered (default 5). */
+  reqMaxDeliver?: number;
+  /** Ack wait: how long a handler may run before redelivery (default 10 min). */
+  reqAckWaitMs?: number;
+  /** Message retention on the request stream (default 24 h). */
+  reqRetentionMs?: number;
   /** Called when a best-effort JetStream write fails (default: silent). */
   onDurableError?: (err: unknown) => void;
 }
@@ -149,6 +190,9 @@ export class A2ANatsAgent {
   private handler?: TaskHandler;
   private kvCards?: KV;
   private kvTasks?: KV;
+  private reqSub?: JetStreamSubscription;
+  /** Corr ids currently being processed from the request stream (dup guard). */
+  private readonly reqInflight = new Set<string>();
   readonly agentId: string;
   private readonly opts: AgentOptions;
 
@@ -207,6 +251,19 @@ export class A2ANatsAgent {
     // Graceful withdraw: remove ourselves from the durable discovery index.
     // (TTL would also expire the entry if we crash instead of stopping.)
     if (this.kvCards) await this.dur("withdraw", () => this.kvCards!.delete(this.agentId));
+    // Let in-flight queued requests finish and ack (no spurious redelivery),
+    // but never block shutdown on a hung handler: those messages stay unacked
+    // and are redelivered to the next start — which is the point.
+    if (this.reqSub) {
+      const rs = this.reqSub;
+      this.reqSub = undefined;
+      await Promise.race([rs.drain().catch(() => rs.unsubscribe()), delay(3000)]);
+      try {
+        rs.unsubscribe();
+      } catch {
+        /* already closed */
+      }
+    }
     for (const sub of this.subs) sub.unsubscribe();
     this.subs = [];
     this.kvCards = undefined;
@@ -248,6 +305,134 @@ export class A2ANatsAgent {
       history: 1,
     });
     await this.restoreTasks();
+    if (this.opts.requestStream !== false) {
+      await this.dur("request-stream", () => this.initRequestStream());
+    }
+  }
+
+  /**
+   * Ensure the per-agent request work-queue (stream + durable push consumer)
+   * exists and start consuming. Requests arrive as PubMsg envelopes whose
+   * reply inbox travels in the X-A2A-Reply header (JetStream does not persist
+   * NATS reply-to, proven empirically on 2.29.3). Unacked deliveries (crash)
+   * are redelivered; dispatch failures nack until REQ_MAX_DELIVER then park a
+   * copy on the ...req.dlq subject.
+   */
+  private async initRequestStream(): Promise<void> {
+    const nc = this.nc!;
+    const js = nc.jetstream();
+    const jsm = await nc.jetstreamManager();
+    const stream = requestStreamFor(this.agentId);
+    const s = subjects(this.agentId);
+    try {
+      await jsm.streams.info(stream);
+    } catch {
+      await jsm.streams.add({
+        name: stream,
+        subjects: [s.req, s.dlq],
+        retention: RetentionPolicy.Limits,
+        max_msgs: 10_000,
+        // Discard.New: a full queue rejects NEW publishes (visible to the client)
+        // instead of silently dropping the oldest pending request.
+        discard: DiscardPolicy.New,
+        max_age: nanos(this.opts.reqRetentionMs ?? REQ_RETENTION_MS),
+        storage: StorageType.File,
+        // 5-minute window: a client retrying the same correlation id (msgID)
+        // cannot enqueue a second copy of the same request.
+        duplicate_window: nanos(5 * 60 * 1000),
+      });
+    }
+    // js.subscribe with a durable name: creates the consumer if missing,
+    // attaches to the server-side config if it exists (config drift-safe).
+    const b = consumerOpts();
+    b.manualAck();
+    b.ackExplicit();
+    b.durable(REQ_CONSUMER_NAME);
+    b.ackWait(this.opts.reqAckWaitMs ?? REQ_ACK_WAIT_MS);
+    b.maxDeliver(this.opts.reqMaxDeliver ?? REQ_MAX_DELIVER);
+    b.deliverAll();
+    b.deliverTo(`${s.req}.deliver`);
+    // No explicit stream: nats.js resolves it from the subject on first use.
+    this.reqSub = await js.subscribe(s.req, b);
+    const sub = this.reqSub;
+    void (async () => {
+      try {
+        for await (const m of sub) await this.onStreamMsg(m);
+      } catch (err) {
+        if (this.running) {
+          this.opts.onDurableError?.(
+            new Error(`a2a req loop stopped: ${String((err as Error)?.message ?? err)}`),
+          );
+        }
+      }
+    })();
+  }
+
+  /** Process one delivery from the request work-queue. */
+  private async onStreamMsg(m: JsMsg): Promise<void> {
+    const corr =
+      m.headers?.get(HDR_CORRELATION_ID) || m.headers?.get("Nats-Msg-Id") || "";
+    if (corr && this.reqInflight.has(corr)) {
+      // Still running here (ack_wait redelivery raced a long handler): extend
+      // the ack window instead of executing a second copy.
+      m.working();
+      return;
+    }
+    const maxDeliver = this.opts.reqMaxDeliver ?? REQ_MAX_DELIVER;
+    const attempts = m.info?.deliveryCount ?? 1;
+    if (corr) this.reqInflight.add(corr);
+    try {
+      // JetStream never persists the NATS reply-to, so the durable path carries
+      // the inbox in a header; the facade routes responds to it.
+      const effReply = m.headers?.get(HDR_REPLY_TO) ?? "";
+      const facade = {
+        data: m.data,
+        headers: m.headers,
+        reply: effReply,
+        respond: (d: Uint8Array): void => {
+          if (!effReply || !this.nc) return;
+          try {
+            this.nc.publish(effReply, d);
+          } catch {
+            /* reply subject gone */
+          }
+        },
+      } as unknown as Msg;
+      await this.onRpc(facade);
+      try {
+        await m.ackAck();
+      } catch {
+        m.ack();
+      }
+    } catch {
+      // Dispatch-level failure (not a handler task-failure — those reply and
+      // ack normally): retry with linear backoff, park on the DLQ at the cap.
+      if (attempts >= maxDeliver) await this.moveToDlq(m, corr, attempts);
+      else m.nak(Math.min(attempts * 1000, 5000));
+    } finally {
+      if (corr) this.reqInflight.delete(corr);
+    }
+  }
+
+  /** Park an unprocessable request on the DLQ subject and ack the delivery. */
+  private async moveToDlq(m: JsMsg, corr: string, attempts: number): Promise<void> {
+    await this.dur("dlq", async () => {
+      const js = this.nc!.jetstream();
+      const copy = newHeaders();
+      for (const [k, v] of m.headers ?? newHeaders()) {
+        // Nats-Msg-Id MUST NOT be copied: inside the duplicate window the
+        // server would silently drop the DLQ republish as a duplicate.
+        if (k === "Nats-Msg-Id") continue;
+        copy.set(k, Array.isArray(v) ? (v[0] ?? "") : v);
+      }
+      copy.set(HDR_DLQ_REASON, `max_deliver (${this.opts.reqMaxDeliver ?? REQ_MAX_DELIVER}) reached`);
+      copy.set(HDR_DLQ_DELIVERIES, String(attempts));
+      await js.publish(subjects(this.agentId).dlq, m.data, {
+        msgID: `${corr || "req"}-dlq-${Date.now()}`,
+        headers: copy,
+      });
+      m.ack();
+    });
   }
 
   /** Load persisted tasks back into the in-memory map. */

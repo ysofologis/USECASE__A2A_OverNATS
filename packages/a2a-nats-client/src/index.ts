@@ -34,6 +34,7 @@ export { A2AOperationError, A2ATimeoutError, A2AProtocolError, TaskFailed } from
 
 export { A2ANatsClient };
 export type { SendOptions, SendMessageResult, StreamEvent, ClientOptions };
+export type { QueueStats, DeadLetterEntry } from "a2a-nats-binding";
 
 /** Options for `serveAgent` — the minimal vendor-facing surface. */
 export interface ServeAgentOptions {
@@ -55,6 +56,14 @@ export interface ServeAgentOptions {
   durable?: boolean;
   /** Retention for persisted task snapshots (default 24 h). */
   taskRetentionMs?: number;
+  /** Disable the durable-mode request work-queue (default true with durable). */
+  requestStream?: boolean;
+  /** Max delivery attempts before a queued request is dead-lettered (default 5). */
+  reqMaxDeliver?: number;
+  /** How long a handler may run before the queue redelivers (default 10 min). */
+  reqAckWaitMs?: number;
+  /** Notified when a best-effort JetStream operation fails. */
+  onDurableError?: (err: unknown) => void;
 }
 
 export interface ServedAgent {
@@ -93,6 +102,10 @@ export async function serveAgent(
     ...(opts.version !== undefined ? { version: opts.version } : {}),
     ...(opts.durable !== undefined ? { durable: opts.durable } : {}),
     ...(opts.taskRetentionMs !== undefined ? { taskRetentionMs: opts.taskRetentionMs } : {}),
+    ...(opts.requestStream !== undefined ? { requestStream: opts.requestStream } : {}),
+    ...(opts.reqMaxDeliver !== undefined ? { reqMaxDeliver: opts.reqMaxDeliver } : {}),
+    ...(opts.reqAckWaitMs !== undefined ? { reqAckWaitMs: opts.reqAckWaitMs } : {}),
+    ...(opts.onDurableError !== undefined ? { onDurableError: opts.onDurableError } : {}),
   });
   agent.onTask(handler);
   await agent.start();
