@@ -16,9 +16,12 @@
  *
  * The prompt travels over stdin (`--message-file -`), so message size and
  * shell quoting are not a concern; the CLI caps it at 4 MiB.
+ *
+ * Process plumbing (spawn, watchdog, kill, failure taxonomy) lives in
+ * `a2a-nats-client`'s `startCliTurn`, shared with the Hermes adapter; only the
+ * OpenClaw-specific argv and envelope parsing live here.
  */
-import { spawn } from "node:child_process";
-import type { ChildProcess } from "node:child_process";
+import { startCliTurn, type CliTurnErrorFactory, type CliTurnHandle } from "a2a-nats-client";
 
 /** Executable name; override with `bin` when openclaw is not on PATH. */
 export const DEFAULT_OPENCLAW_BIN = "openclaw";
@@ -101,6 +104,10 @@ export class OpenClawTurnError extends Error {
     this.detail = opts.detail ?? "";
   }
 }
+
+/** Adapter error factory handed to the shared CLI turn runner. */
+const makeError: CliTurnErrorFactory = (kind, message, opts = {}) =>
+  new OpenClawTurnError(kind, message, opts);
 
 /**
  * Build the CLI argv for one turn. Exported so the flags the adapter depends
@@ -210,113 +217,23 @@ export function parseTurnEnvelope(stdout: string): OpenClawTurnResult {
 }
 
 /** A running turn: await `result`, or `kill()` it (cancel / shutdown). */
-export interface OpenClawTurnHandle {
-  /** The child process, absent when the binary could not even be spawned. */
-  child?: ChildProcess;
-  result: Promise<OpenClawTurnResult>;
-  kill(signal?: NodeJS.Signals): void;
-}
+export type OpenClawTurnHandle = CliTurnHandle<OpenClawTurnResult>;
 
 /**
  * Start one OpenClaw turn. Resolves with the parsed envelope; rejects with
  * `OpenClawTurnError` of kind `spawn` | `exit` | `status` | `timeout` | `killed`.
  */
 export function startOpenClawTurn(opts: OpenClawTurnOptions): OpenClawTurnHandle {
-  const bin = opts.bin ?? DEFAULT_OPENCLAW_BIN;
-  const args = buildTurnArgs(opts);
-
-  // A missing binary surfaces as an 'error' event, not a throw; the close
-  // handler below turns spawnError into an OpenClawTurnError.
-  const child = spawn(bin, args, {
-    stdio: ["pipe", "pipe", "pipe"],
+  return startCliTurn({
+    bin: opts.bin ?? DEFAULT_OPENCLAW_BIN,
+    args: buildTurnArgs(opts),
+    message: opts.message,
+    makeError,
+    parse: parseTurnEnvelope,
+    ...(opts.timeoutSec !== undefined ? { timeoutSec: opts.timeoutSec } : {}),
+    ...(opts.killGraceMs !== undefined ? { killGraceMs: opts.killGraceMs } : {}),
     ...(opts.env ? { env: opts.env } : {}),
   });
-
-  let killed = false;
-  let timedOut = false;
-  let stdout = "";
-  let stderr = "";
-  const spawnError: { error?: Error } = {};
-
-  child.stdout?.setEncoding("utf8");
-  child.stderr?.setEncoding("utf8");
-  child.stdout?.on("data", (chunk: string) => (stdout += chunk));
-  child.stderr?.on("data", (chunk: string) => (stderr += chunk));
-  child.on("error", (err) => (spawnError.error = err));
-
-  // The CLI enforces --timeout itself; this watchdog only catches a wedged
-  // process that never returns, so it fires after a grace period.
-  let timer: NodeJS.Timeout | undefined;
-  if (opts.timeoutSec !== undefined) {
-    const grace = opts.killGraceMs ?? KILL_GRACE_MS;
-    timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGKILL");
-    }, opts.timeoutSec * 1000 + grace);
-    timer.unref?.();
-  }
-
-  // If the CLI died before reading the prompt, the write fails with EPIPE; that
-  // is not an error worth surfacing — the exit-envelope path already covers it.
-  child.stdin?.on("error", () => {});
-  child.stdin?.write(opts.message);
-  child.stdin?.end();
-
-  const result = new Promise<OpenClawTurnResult>((resolve, reject) => {
-    child.on("close", (code) => {
-      if (timer) clearTimeout(timer);
-      if (spawnError.error) {
-        reject(
-          new OpenClawTurnError(
-            "spawn",
-            `failed to run ${bin}: ${spawnError.error.message}`,
-            { cause: spawnError.error },
-          ),
-        );
-        return;
-      }
-      if (killed) {
-        reject(new OpenClawTurnError("killed", "openclaw turn was canceled", { exitCode: code }));
-        return;
-      }
-      if (timedOut) {
-        reject(
-          new OpenClawTurnError(
-            "timeout",
-            `openclaw turn exceeded ${opts.timeoutSec}s watchdog`,
-            { exitCode: code },
-          ),
-        );
-        return;
-      }
-      try {
-        // A non-zero exit may still carry a usable envelope; parse first so the
-        // agent-facing failure message comes from OpenClaw, not from a stack.
-        resolve(parseTurnEnvelope(stdout));
-      } catch (err) {
-        if (code !== 0 && !(err instanceof OpenClawTurnError && err.kind === "status")) {
-          reject(
-            new OpenClawTurnError(
-              "exit",
-              `openclaw exited with code ${code}`,
-              { exitCode: code, detail: (stderr || stdout).slice(-500), cause: err },
-            ),
-          );
-        } else {
-          reject(err);
-        }
-      }
-    });
-  });
-
-  return {
-    child,
-    result,
-    kill: (signal: NodeJS.Signals = "SIGTERM") => {
-      killed = true;
-      child.kill(signal);
-    },
-  };
 }
 
 /** Convenience wrapper for callers that never cancel. */
@@ -325,4 +242,4 @@ export async function runOpenClawTurn(opts: OpenClawTurnOptions): Promise<OpenCl
 }
 
 /** Grace period between the CLI's own timeout and our kill switch. */
-export const KILL_GRACE_MS = 15_000;
+export { KILL_GRACE_MS } from "a2a-nats-client";

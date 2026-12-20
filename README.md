@@ -2,13 +2,13 @@
 
 [![A2A](https://img.shields.io/badge/A2A-1.0.0-blue)](https://a2a-protocol.org/latest/)
 [![binding](https://img.shields.io/badge/binding-nats%2Fv1-4c8)](https://github.com/a2a-overnats/bindings/nats/v1)
-[![test](https://img.shields.io/badge/tests-unit%2027%2F27%20%C2%B7%20e2e%2021%2F21-brightgreen)](#tests)
+[![test](https://img.shields.io/badge/tests-binding%2028%20%C2%B7%20openclaw%2023%20%C2%B7%20hermes%2022-brightgreen)](#tests)
 
 Run the **Agent2Agent (A2A) protocol v1.0** over **NATS** as a custom protocol binding —
 so agents discover each other, trade tasks, stream progress, and cancel work **without
 exposing a single HTTP port**. Ships as a low-level binding package, a turnkey integration
-client ("add A2A to any Node/TS agent in ~10 lines"), and an adapter that puts a **real
-OpenClaw agent** on the bus unchanged.
+client ("add A2A to any Node/TS agent in ~10 lines"), and adapters that put a **real
+OpenClaw agent** or a **real Hermes Agent** on the bus unchanged.
 
 - Spec: [A2A v1.0.0](https://a2a-protocol.org/latest/specification/) (Linux Foundation / AAIF)
 - Binding declaration: `AgentCard.supportedInterfaces[].protocolBinding = https://github.com/a2a-overnats/bindings/nats/v1`
@@ -36,6 +36,7 @@ ordered streaming with explicit completion, documented limitations.
 | [`packages/a2a-nats-binding`](packages/a2a-nats-binding) | Wire contract (subjects, headers, envelopes, ProtoJSON types), `A2ANatsAgent` (server), `A2ANatsClient` (client). |
 | [`packages/a2a-nats-client`](packages/a2a-nats-client) | Vendor integration layer: `serveAgent()` + `connectA2A()` + helpers. |
 | [`packages/a2a-openclaw-adapter`](packages/a2a-openclaw-adapter) | Turn a real OpenClaw agent into an A2A agent: `serveOpenClawAgent()` and the `openclaw-a2a-agent` CLI. |
+| [`packages/a2a-hermes-adapter`](packages/a2a-hermes-adapter) | Turn a real Hermes Agent into an A2A agent: `serveHermesAgent()` and the `hermes-a2a-agent` CLI. |
 | [`examples/`](examples) | Runnable two-agent exchange + captured transcripts. |
 
 ## Quick start
@@ -46,6 +47,9 @@ pnpm -r build
 
 # real OpenClaw agents on the mesh (two adapter processes + orchestrator)
 node examples/openclaw-mesh.mjs
+
+# cross-adapter mesh: a real Hermes agent and a real OpenClaw agent trading tasks
+node examples/hermes-mesh.mjs
 
 # two-agent demo (discovery → streaming → handoff → follow-up → cancel)
 node examples/two-openclaw-agents.mjs
@@ -206,6 +210,52 @@ follow-up in one context came back with *"Three bullets."*
 **Cancel:** `tasks/cancel` is detected by the handler poll (default 250 ms), the CLI
 child is killed, and the task lands on `TASK_STATE_CANCELED`.
 
+## Put a real Hermes Agent on the mesh
+
+`a2a-hermes-adapter` mirrors the OpenClaw adapter for [Hermes Agent](https://hermes-agent.nousresearch.com/docs):
+one `hermes chat` turn per A2A task. The CLI flags are verified against
+`hermes chat --help` plus live probes (2026-12-20) — `--query-file -` (prompt on
+stdin), `--format stream-json` (JSONL events), `--resume <session_id>`, `--model`,
+`--max-turns`, `--source tool`.
+
+```bash
+# expose the local Hermes agent as a2a agent "hermes-researcher"
+node packages/a2a-hermes-adapter/dist/cli.js \
+  --agent-id hermes-researcher \
+  --name "Researcher (Hermes)" \
+  --skill research:Answer a research question in 3 short bullets with sources \
+  --max-turns 6 --timeout-sec 240 --durable --verbose
+```
+
+```ts
+import { serveHermesAgent } from "a2a-hermes-adapter";
+await serveHermesAgent({ agentId: "hermes-researcher", maxTurns: 6 });
+```
+
+**Context mapping:** an A2A `contextId` is mapped onto a Hermes session. Hermes
+session ids are opaque and minted by the CLI (unlike OpenClaw's deterministic
+session keys), so the adapter keeps an in-memory `contextId → sessionId` map:
+the first task in a context starts a fresh session, follow-ups `--resume` it.
+Limitation: continuity lives inside the adapter process — a restart starts fresh
+sessions for old contexts.
+
+**Failure parsing:** on gateway/provider errors the `hermes chat` process can
+still exit 0 while its result event carries `exit_code: 2` plus an `error`
+string; the adapter treats that as a task failure. `--run-budget` is rejected by
+some gateway providers, so per-turn deadlines are enforced by the adapter's
+watchdog (`--timeout-sec`), which also powers `tasks/cancel` (kills the CLI
+child).
+
+Both adapters share the turn-process plumbing (spawn, stdin prompt, watchdog,
+kill, failure taxonomy) via `startCliTurn` in `a2a-nats-client`.
+
+**Cancel:** same as OpenClaw — `tasks/cancel` is detected by the handler poll
+(default 250 ms), the CLI child is killed, and the task lands on
+`TASK_STATE_CANCELED`.
+
+A live Hermes ↔ OpenClaw run (research → cross-adapter review → context memory →
+cancel) is captured in [`examples/HERMES_MESH_TRANSCRIPT.md`](examples/HERMES_MESH_TRANSCRIPT.md).
+
 ## Wire contract (summary)
 
 ```
@@ -269,6 +319,7 @@ agents, so list with `{ index: false }` or make all agents durable.
 pnpm test                                        # unit (no broker needed)
 A2A_E2E=1 pnpm --filter a2a-nats-binding test    # e2e against a live broker
 A2A_E2E=1 pnpm --filter a2a-openclaw-adapter test
+A2A_E2E=1 pnpm --filter a2a-hermes-adapter test
 bash scripts/run-e2e.sh                          # binding e2e against the live broker
 ```
 
@@ -284,10 +335,11 @@ node --test dist/test/openclaw.test.js                 # unit, no broker
 A2A_E2E=1 node --test dist/test/mesh.test.js           # needs a broker
 ```
 
-Current status (2026-12-18): binding **11/11 unit + 9/9 e2e + 5/5 durable e2e**, adapter
-**16/16 unit + 7/7 mesh e2e**, all green against `nats://nats.my:4222` (NATS 2.15.4,
-JetStream on). The adapter's e2e tests use a **fake** `openclaw` binary, so no model calls
-happen in CI; the live-model path is covered by `examples/openclaw-mesh.mjs`.
+Current status (2026-12-20): binding **28/28** (unit + e2e + durable + request-queue),
+OpenClaw adapter **23/23**, Hermes adapter **22/22** (15 unit + 7 mesh e2e), all green
+against `nats://nats.my:4222` (NATS 2.15.4, JetStream on). The adapters' e2e tests use a
+**fake** CLI binary, so no model calls happen in CI; the live-model path is covered by
+`examples/openclaw-mesh.mjs` and `examples/hermes-mesh.mjs`.
 
 The binding covers discovery, send, stream, tasks/get, tasks/list, cancel semantics,
 unknown-agent timeout, terminal-state guard, handler-return artifact wrapping, and durable
@@ -324,6 +376,17 @@ OpenClaw adapter (v0.1):
 - File parts (`url` / `raw`) are referenced in the prompt, not fetched and attached.
 - Every turn uses the adapter's `--model`; per-task model selection is not wired.
 
+Hermes adapter (v0.1):
+
+- Same coarse progress / cancel / file-part limits as the OpenClaw adapter (one
+  `hermes chat` turn per task).
+- Context → session continuity is in-memory (`contextId → Hermes session id`): an
+  adapter restart loses the mapping and later tasks in old contexts start fresh
+  sessions (Hermes session ids are CLI-minted, nothing deterministic to rebuild from).
+- Per-turn deadlines use the adapter watchdog only: `--run-budget` is rejected by some
+  gateway providers (verified live), so no CLI-side deadline is assumed.
+- Every turn uses the adapter's `--model`; per-task model selection is not wired.
+
 ## Layout
 
 ```
@@ -339,15 +402,24 @@ packages/a2a-nats-client/src/
   demo.ts       echo-agent end-to-end demo
   agents/echo-agent.ts  reference agent
 packages/a2a-openclaw-adapter/src/
-  openclaw.ts   CLI turn runner (argv, envelope parsing, timeouts, kill)
+  openclaw.ts   CLI turn runner (argv, envelope parsing) on shared startCliTurn
   agent.ts      serveOpenClawAgent — A2A handler ↔ one OpenClaw turn
   cli.ts        openclaw-a2a-agent binary
   test/         unit (fake CLI) + mesh e2e (fake CLI, live broker)
+packages/a2a-hermes-adapter/src/
+  hermes.ts     CLI turn runner (argv, stream-json parsing) on shared startCliTurn
+  agent.ts      serveHermesAgent — A2A handler ↔ one hermes chat turn
+  cli.ts        hermes-a2a-agent binary
+  test/         unit (fake CLI) + mesh e2e (fake CLI, live broker)
+packages/a2a-nats-client/src/
+  cli-turn.ts   shared CLI-process plumbing (spawn/stdin/watchdog/kill) for adapters
 examples/
   two-openclaw-agents.mjs  two-agent exchange (this README's transcript)
   openclaw-mesh.mjs        two REAL OpenClaw agents over the mesh
+  hermes-mesh.mjs          REAL Hermes agent ↔ REAL OpenClaw agent over the mesh
   TRANSCRIPT.md            captured run + commentary
   OPENCLAW_MESH_TRANSCRIPT.md  live OpenClaw run + what it proves
+  HERMES_MESH_TRANSCRIPT.md    live cross-adapter run + what it proves
 ```
 
 ## License

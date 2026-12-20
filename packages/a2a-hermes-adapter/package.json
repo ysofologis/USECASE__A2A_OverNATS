@@ -1,0 +1,27 @@
+{
+  "name": "a2a-hermes-adapter",
+  "version": "0.1.0",
+  "description": "Expose a Hermes Agent as an A2A v1.0 agent over the NATS binding (and call Hermes agents from the mesh)",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": ["dist"],
+  "bin": {
+    "hermes-a2a-agent": "dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test dist/test/*.test.js"
+  },
+  "keywords": ["a2a", "agent2agent", "nats", "hermes", "agents"],
+  "license": "MIT",
+  "dependencies": {
+    "a2a-nats-binding": "workspace:*",
+    "a2a-nats-client": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0",
+    "@types/node": "^26.0.0",
+    "nats": "^2.29.3"
+  }
+}

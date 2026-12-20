@@ -166,6 +166,25 @@ importers:
 
   .: {}
 
+  packages/a2a-hermes-adapter:
+    dependencies:
+      a2a-nats-binding:
+        specifier: workspace:*
+        version: link:../a2a-nats-binding
+      a2a-nats-client:
+        specifier: workspace:*
+        version: link:../a2a-nats-client
+    devDependencies:
+      '@types/node':
+        specifier: ^26.0.0
+        version: 26.6.6
+      nats:
+        specifier: ^2.29.3
+        version: 2.29.3
+      typescript:
+        specifier: ^5.9.0
+        version: 5.9.3
+
   packages/a2a-nats-binding:
     dependencies:
       nats:
@@ -187,6 +206,22 @@ importers:
       nats:
         specifier: ^2.29.3
         version: 2.29.3
+    devDependencies:
+      '@types/node':
+        specifier: ^26.0.0
+        version: 26.6.6
+      typescript:
+        specifier: ^5.9.0
+        version: 5.9.3
+
+  packages/a2a-openclaw-adapter:
+    dependencies:
+      a2a-nats-binding:
+        specifier: workspace:*
+        version: link:../a2a-nats-binding
+      a2a-nats-client:
+        specifier: workspace:*
+        version: link:../a2a-nats-client
     devDependencies:
       '@types/node':
         specifier: ^26.0.0

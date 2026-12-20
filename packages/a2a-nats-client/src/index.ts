@@ -33,6 +33,15 @@ export type {
 export { A2AOperationError, A2ATimeoutError, A2AProtocolError, TaskFailed } from "a2a-nats-binding";
 
 export { A2ANatsClient };
+export {
+  startCliTurn,
+  KILL_GRACE_MS,
+  type CliTurnSpec,
+  type CliTurnHandle,
+  type CliTurnErrorLike,
+  type CliTurnErrorFactory,
+  type CliTurnFailureKind,
+} from "./cli-turn.js";
 export type { SendOptions, SendMessageResult, StreamEvent, ClientOptions };
 export type { QueueStats, DeadLetterEntry } from "a2a-nats-binding";
 
@@ -62,6 +71,8 @@ export interface ServeAgentOptions {
   reqMaxDeliver?: number;
   /** How long a handler may run before the queue redelivers (default 10 min). */
   reqAckWaitMs?: number;
+  /** Retention for the per-agent request stream (default 24 h). */
+  reqRetentionMs?: number;
   /** Notified when a best-effort JetStream operation fails. */
   onDurableError?: (err: unknown) => void;
 }
@@ -105,6 +116,7 @@ export async function serveAgent(
     ...(opts.requestStream !== undefined ? { requestStream: opts.requestStream } : {}),
     ...(opts.reqMaxDeliver !== undefined ? { reqMaxDeliver: opts.reqMaxDeliver } : {}),
     ...(opts.reqAckWaitMs !== undefined ? { reqAckWaitMs: opts.reqAckWaitMs } : {}),
+    ...(opts.reqRetentionMs !== undefined ? { reqRetentionMs: opts.reqRetentionMs } : {}),
     ...(opts.onDurableError !== undefined ? { onDurableError: opts.onDurableError } : {}),
   });
   agent.onTask(handler);
